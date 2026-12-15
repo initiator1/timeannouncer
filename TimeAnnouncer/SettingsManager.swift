@@ -10,6 +10,9 @@ class SettingsManager {
         static let voiceProvider = "voiceProvider"
         static let timingMode = "timingMode"
         static let volume = "volume"
+        static let quietHoursEnabled = "quietHoursEnabled"
+        static let quietHoursStartMinutes = "quietHoursStartMinutes"
+        static let quietHoursEndMinutes = "quietHoursEndMinutes"
         static let hasAppliedFirstLaunchDefaults = "hasAppliedFirstLaunchDefaults"
         static let shouldShowFirstLaunchWelcome = "shouldShowFirstLaunchWelcome"
 
@@ -27,6 +30,7 @@ class SettingsManager {
         case system = "system"
         case elevenlabs = "elevenlabs"
         case kokoro = "kokoro"
+        case whisper = "whisper"
     }
 
     enum TimingMode: String {
@@ -55,6 +59,9 @@ class SettingsManager {
         defaults.set(VoiceProvider.system.rawValue, forKey: Keys.voiceProvider)
         defaults.set(TimingMode.clockAligned.rawValue, forKey: Keys.timingMode)
         defaults.set(Float(0.25), forKey: Keys.volume)
+        defaults.set(false, forKey: Keys.quietHoursEnabled)
+        defaults.set(TimeAnnouncementSchedule.defaultQuietHoursStartMinutes, forKey: Keys.quietHoursStartMinutes)
+        defaults.set(TimeAnnouncementSchedule.defaultQuietHoursEndMinutes, forKey: Keys.quietHoursEndMinutes)
         defaults.set(true, forKey: Keys.hasAppliedFirstLaunchDefaults)
         defaults.set(true, forKey: Keys.shouldShowFirstLaunchWelcome)
 
@@ -139,6 +146,53 @@ class SettingsManager {
         set {
             defaults.set(newValue, forKey: Keys.volume)
         }
+    }
+
+    var quietHoursEnabled: Bool {
+        get {
+            defaults.bool(forKey: Keys.quietHoursEnabled)
+        }
+        set {
+            defaults.set(newValue, forKey: Keys.quietHoursEnabled)
+        }
+    }
+
+    var quietHoursStartMinutes: Int {
+        get {
+            guard let value = defaults.object(forKey: Keys.quietHoursStartMinutes) as? Int,
+                  TimeAnnouncementSchedule.isValidMinutesFromMidnight(value) else {
+                return TimeAnnouncementSchedule.defaultQuietHoursStartMinutes
+            }
+            return value
+        }
+        set {
+            guard TimeAnnouncementSchedule.isValidMinutesFromMidnight(newValue) else { return }
+            defaults.set(newValue, forKey: Keys.quietHoursStartMinutes)
+        }
+    }
+
+    var quietHoursEndMinutes: Int {
+        get {
+            guard let value = defaults.object(forKey: Keys.quietHoursEndMinutes) as? Int,
+                  TimeAnnouncementSchedule.isValidMinutesFromMidnight(value) else {
+                return TimeAnnouncementSchedule.defaultQuietHoursEndMinutes
+            }
+            return value
+        }
+        set {
+            guard TimeAnnouncementSchedule.isValidMinutesFromMidnight(newValue) else { return }
+            defaults.set(newValue, forKey: Keys.quietHoursEndMinutes)
+        }
+    }
+
+    func isInQuietHours(at date: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard quietHoursEnabled else { return false }
+        return TimeAnnouncementSchedule.isInQuietHours(
+            at: date,
+            startMinutes: quietHoursStartMinutes,
+            endMinutes: quietHoursEndMinutes,
+            calendar: calendar
+        )
     }
 
     var hasElevenLabsApiKey: Bool {

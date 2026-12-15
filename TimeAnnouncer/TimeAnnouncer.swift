@@ -2,7 +2,8 @@ import Foundation
 import AppKit
 import AVFoundation
 
-class TimeAnnouncer {
+@MainActor
+class TimeAnnouncer: NSObject, AVAudioPlayerDelegate, NSSpeechSynthesizerDelegate {
     private var timer: Timer?
     private let synthesizer = NSSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
@@ -17,9 +18,15 @@ class TimeAnnouncer {
     // Fix 3: Track in-flight ElevenLabs tasks for cancellation
     private var currentAnnouncementTask: Task<Void, Never>?
     private var pendingAnnouncementText: String?
+    private(set) var speechStatus: String?
+    var onSpeechStatusChange: (() -> Void)?
+    private var systemSpeechActive = false
+    private var fallbackStatus: String?
 
     init(settingsManager: SettingsManager) {
         self.settingsManager = settingsManager
+        super.init()
+        synthesizer.delegate = self
     }
 
     func start() {
@@ -98,9 +105,11 @@ class TimeAnnouncer {
     /// Schedules announcements at a fixed interval from now
     private func scheduleFixedInterval() {
         announceCurrentTime()
-        let interval = TimeInterval(settingsManager.intervalMinutes * 60)
+        // Convert before multiplying so a persisted large interval cannot trap.
+        let interval = TimeInterval(settingsManager.intervalMinutes) * 60
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            self?.announceCurrentTime()
+            // This timer is installed only on RunLoop.main below.
+            MainActor.assumeIsolated { self?.announceCurrentTime() }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
@@ -112,6 +121,16 @@ class TimeAnnouncer {
         stopAllAudio()
     }
 
+    func cancelCurrentSpeech() {
+        stopAllAudio()
+    }
+
+    private func setSpeechStatus(_ status: String?) {
+        guard speechStatus != status else { return }
+        speechStatus = status
+        onSpeechStatusChange?()
+    }
+
     func updateInterval(minutes: Int) {
         if settingsManager.isEnabled {
             start() // Restart with new interval
@@ -119,9 +138,23 @@ class TimeAnnouncer {
     }
 
     // Fix 1: Guard against rapid-fire announcements
-    private func shouldAnnounce() -> Bool {
+    private func shouldAnnounce(at date: Date = Date()) -> Bool {
         guard let last = lastAnnouncementTime else { return true }
-        return Date().timeIntervalSince(last) >= minimumAnnouncementGap
+        return date.timeIntervalSince(last) >= minimumAnnouncementGap
+    }
+
+    func shouldDeliverAnnouncement(
+        force: Bool = false,
+        at date: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Bool {
+        if force {
+            return true
+        }
+        if settingsManager.isInQuietHours(at: date, calendar: calendar) {
+            return false
+        }
+        return shouldAnnounce(at: date)
     }
 
     // Fix 2: Clean audio state before new playback
@@ -133,7 +166,10 @@ class TimeAnnouncer {
         pendingAnnouncementText = nil
         audioPlayer?.stop()
         audioPlayer = nil
+        systemSpeechActive = false
+        fallbackStatus = nil
         synthesizer.stopSpeaking()
+        setSpeechStatus(nil)
         return audioGeneration
     }
 
@@ -142,27 +178,33 @@ class TimeAnnouncer {
     }
 
     func announceCurrentTime(force: Bool = false) {
-        let timeString = formatTimeForSpeech()
-        announce(timeString, force: force)
+        let now = Date()
+        let time = Calendar.current.dateComponents([.hour, .minute], from: now)
+        let timeString = Self.formatTimeForSpeech(hour: time.hour ?? 0, minute: time.minute ?? 0)
+        announce(timeString, force: force, at: now)
     }
+
+    static let voicePreviewText = "It's ten thirty"
 
     func previewSelectedVoice() {
-        announce("It's ten thirty", force: true)
+        announce(Self.voicePreviewText, force: true)
     }
 
-    private func announce(_ text: String, force: Bool = false) {
+    private func announce(_ text: String, force: Bool = false, at date: Date = Date()) {
         if force, currentAnnouncementTask != nil, pendingAnnouncementText == text {
             return
         }
 
-        guard force || shouldAnnounce() else { return }
-        lastAnnouncementTime = Date()
+        guard shouldDeliverAnnouncement(force: force, at: date) else { return }
+        lastAnnouncementTime = date
 
         switch settingsManager.voiceProvider {
         case .elevenlabs:
             announceWithElevenLabs(text)
         case .kokoro:
-            announceWithKokoro(text)
+            announceWithKokoro(text, voice: .heart)
+        case .whisper:
+            announceWithKokoro(text, voice: .nicole)
         case .system:
             announceWithSystemVoice(text)
         }
@@ -173,13 +215,22 @@ class TimeAnnouncer {
         speakWithSystemVoice(text)
     }
 
-    private func speakWithSystemVoice(_ text: String) {
+    private func speakWithSystemVoice(
+        _ text: String,
+        fallbackFrom provider: String? = nil,
+        fallbackGuidance: String? = nil
+    ) {
+        fallbackStatus = provider.map { "\($0) unavailable. Using System Voice. \(fallbackGuidance ?? "See Voice menu.")" }
         synthesizer.volume = settingsManager.volume
-        synthesizer.startSpeaking(text)
+        systemSpeechActive = synthesizer.startSpeaking(text)
+        setSpeechStatus(systemSpeechActive
+            ? fallbackStatus ?? "Playing System Voice"
+            : "Speech could not start. Try Preview Voice again.")
     }
 
     private func announceWithElevenLabs(_ text: String) {
         let generation = stopAllAudio()
+        setSpeechStatus("Preparing ElevenLabs voice…")
         pendingAnnouncementText = text
         currentAnnouncementTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
@@ -190,7 +241,7 @@ class TimeAnnouncer {
                     guard let self = self, self.isCurrentAnnouncement(generation) else { return }
                     self.currentAnnouncementTask = nil
                     self.pendingAnnouncementText = nil
-                    self.playAudio(data: audioData)
+                    self.playAudio(data: audioData, fallbackText: text, provider: "ElevenLabs")
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -199,25 +250,27 @@ class TimeAnnouncer {
                     guard let self = self, self.isCurrentAnnouncement(generation) else { return }
                     self.currentAnnouncementTask = nil
                     self.pendingAnnouncementText = nil
-                    self.speakWithSystemVoice(text)
+                    self.speakWithSystemVoice(text, fallbackFrom: "ElevenLabs")
                 }
             }
         }
     }
 
-    private func announceWithKokoro(_ text: String) {
+    private func announceWithKokoro(_ text: String, voice: KokoroClient.Voice) {
         let generation = stopAllAudio()
+        let provider = voice.playbackName
+        setSpeechStatus("Preparing \(provider) voice…")
         pendingAnnouncementText = text
         currentAnnouncementTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             do {
-                let audioData = try await KokoroClient.fetchSpeech(text: text)
+                let audioData = try await KokoroClient.fetchSpeech(text: text, voice: voice)
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self = self, self.isCurrentAnnouncement(generation) else { return }
                     self.currentAnnouncementTask = nil
                     self.pendingAnnouncementText = nil
-                    self.playAudio(data: audioData)
+                    self.playAudio(data: audioData, fallbackText: text, provider: provider)
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -226,13 +279,19 @@ class TimeAnnouncer {
                     guard let self = self, self.isCurrentAnnouncement(generation) else { return }
                     self.currentAnnouncementTask = nil
                     self.pendingAnnouncementText = nil
-                    self.speakWithSystemVoice(text)
+                    let guidance: String?
+                    if case .repairRequired? = error as? KokoroError {
+                        guidance = "Choose Voice > Repair Kokoro Install."
+                    } else {
+                        guidance = nil
+                    }
+                    self.speakWithSystemVoice(text, fallbackFrom: provider, fallbackGuidance: guidance)
                 }
             }
         }
     }
 
-    private func playAudio(data: Data) {
+    private func playAudio(data: Data, fallbackText: String, provider: String) {
         // Stop any existing audio before new playback
         audioPlayer?.stop()
         audioPlayer = nil
@@ -240,33 +299,43 @@ class TimeAnnouncer {
 
         do {
             audioPlayer = try AVAudioPlayer(data: data)
+            audioPlayer?.delegate = self
             audioPlayer?.volume = settingsManager.volume
-            audioPlayer?.play()
+            audioPlayer?.prepareToPlay()
+            if audioPlayer?.play() == true {
+                setSpeechStatus("Playing \(provider) voice")
+            } else {
+                stopAllAudio()
+                speakWithSystemVoice(fallbackText, fallbackFrom: provider)
+            }
         } catch {
             print("Audio playback error: \(error)")
-            announceWithSystemVoice(formatTimeForSpeech())
+            stopAllAudio()
+            speakWithSystemVoice(fallbackText, fallbackFrom: provider)
         }
     }
 
-    private func formatTimeForSpeech() -> String {
-        let now = Date()
-        let calendar = Calendar.current
-
-        var hour = calendar.component(.hour, from: now)
-        let minute = calendar.component(.minute, from: now)
-
-        // Determine AM/PM
-        let isPM = hour >= 12
-        let period = isPM ? "P.M." : "A.M."
-
-        // Convert to 12-hour format
-        if hour == 0 {
-            hour = 12
-        } else if hour > 12 {
-            hour -= 12
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self, weak player] in
+            guard let self, let player, self.audioPlayer === player else { return }
+            self.audioPlayer = nil
+            self.setSpeechStatus(flag ? nil : "Audio playback stopped. Try Preview Voice again.")
         }
+    }
 
-        let hourWord = numberToWord(hour)
+    nonisolated func speechSynthesizer(_ sender: NSSpeechSynthesizer, didFinishSpeaking finishedSpeaking: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.systemSpeechActive, !self.synthesizer.isSpeaking else { return }
+            self.systemSpeechActive = false
+            self.setSpeechStatus(finishedSpeaking
+                ? self.fallbackStatus
+                : "Speech stopped before completion. Try Preview Voice again.")
+        }
+    }
+
+    static func formatTimeForSpeech(hour: Int, minute: Int) -> String {
+        let period = hour >= 12 ? "P.M." : "A.M."
+        let hourWord = numberToWord((hour + 11) % 12 + 1)
 
         // Format the spoken time
         if minute == 0 {
@@ -279,12 +348,12 @@ class TimeAnnouncer {
         }
     }
 
-    private func numberToWord(_ n: Int) -> String {
+    private static func numberToWord(_ n: Int) -> String {
         let words = ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
         return n <= 12 ? words[n] : "\(n)"
     }
 
-    private func minuteToWord(_ minute: Int) -> String {
+    private static func minuteToWord(_ minute: Int) -> String {
         let ones = ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
         let teens = ["ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
         let tens = ["", "", "twenty", "thirty", "forty", "fifty"]

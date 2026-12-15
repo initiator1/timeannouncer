@@ -12,13 +12,21 @@ struct TimeAnnouncerApp: App {
     }
 }
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem?
     var popover: NSPopover?
     var timeAnnouncer: TimeAnnouncer?
     var settingsManager = AppDelegate.makeSettingsManager()
+    private weak var statusHeaderMenuItem: NSMenuItem?
 
     static let supportPageURL = "https://ko-fi.com/initiatorworks?app=timeannouncer"
+    private static let quietHoursPresets: [(startMinutes: Int, endMinutes: Int)] = [
+        (22 * 60, 7 * 60),
+        (22 * 60, 8 * 60),
+        (23 * 60, 7 * 60),
+        (21 * 60, 8 * 60)
+    ]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Hide dock icon - we're a menu bar only app
@@ -28,6 +36,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Initialize the time announcer
         timeAnnouncer = TimeAnnouncer(settingsManager: settingsManager)
+        timeAnnouncer?.onSpeechStatusChange = { [weak self] in self?.setupMenu() }
 
         // Create the status bar item
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -55,18 +64,42 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Applications and Spotlight remain a way back to the controls when
+        // the clock icon is hidden among other menu-bar items.
+        sender.activate(ignoringOtherApps: true)
+        if !flag {
+            DispatchQueue.main.async { [weak self] in
+                self?.statusItem?.button?.performClick(nil)
+            }
+        }
+        return false
+    }
+
     func setupMenu() {
         let menu = NSMenu()
+        menu.delegate = self
 
         // Status header
-        let statusItem = NSMenuItem(title: settingsManager.isEnabled ? "✓ Announcing" : "Paused", action: nil, keyEquivalent: "")
-        statusItem.isEnabled = false
-        menu.addItem(statusItem)
+        let statusHeaderItem = NSMenuItem(title: statusHeaderTitle, action: nil, keyEquivalent: "")
+        statusHeaderItem.isEnabled = false
+        menu.addItem(statusHeaderItem)
+        self.statusHeaderMenuItem = statusHeaderItem
 
         // Current interval display
         let intervalItem = NSMenuItem(title: "Every \(settingsManager.intervalMinutes) min", action: nil, keyEquivalent: "")
         intervalItem.isEnabled = false
         menu.addItem(intervalItem)
+
+        if settingsManager.quietHoursEnabled {
+            let quietRange = TimeAnnouncementSchedule.formatQuietHoursRange(
+                startMinutes: settingsManager.quietHoursStartMinutes,
+                endMinutes: settingsManager.quietHoursEndMinutes
+            )
+            let quietStatusItem = NSMenuItem(title: "Quiet Hours: \(quietRange)", action: nil, keyEquivalent: "")
+            quietStatusItem.isEnabled = false
+            menu.addItem(quietStatusItem)
+        }
 
         let voiceStatusItem = NSMenuItem(title: voiceStatusTitle, action: nil, keyEquivalent: "")
         voiceStatusItem.isEnabled = false
@@ -121,7 +154,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Timing Mode submenu
         let timingMenu = NSMenu()
 
-        let clockAlignedItem = NSMenuItem(title: "Clock-Aligned (:00, :15, :30, :45)", action: #selector(selectClockAligned), keyEquivalent: "")
+        let clockAlignedItem = NSMenuItem(title: "Clock-Aligned", action: #selector(selectClockAligned), keyEquivalent: "")
         clockAlignedItem.target = self
         clockAlignedItem.state = settingsManager.timingMode == .clockAligned ? .on : .off
         timingMenu.addItem(clockAlignedItem)
@@ -135,6 +168,58 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         timingMenuItem.submenu = timingMenu
         menu.addItem(timingMenuItem)
 
+        // Quiet Hours submenu
+        let quietHoursMenu = NSMenu()
+
+        let enableQuietHoursItem = NSMenuItem(
+            title: "Enable Quiet Hours",
+            action: #selector(toggleQuietHours),
+            keyEquivalent: ""
+        )
+        enableQuietHoursItem.target = self
+        enableQuietHoursItem.state = settingsManager.quietHoursEnabled ? .on : .off
+        quietHoursMenu.addItem(enableQuietHoursItem)
+
+        quietHoursMenu.addItem(NSMenuItem.separator())
+
+        var matchedQuietHoursPreset = false
+        for (index, preset) in Self.quietHoursPresets.enumerated() {
+            let title = TimeAnnouncementSchedule.formatQuietHoursRange(
+                startMinutes: preset.startMinutes,
+                endMinutes: preset.endMinutes
+            )
+            let item = NSMenuItem(title: title, action: #selector(setPresetQuietHours(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            let isSelected = settingsManager.quietHoursEnabled
+                && settingsManager.quietHoursStartMinutes == preset.startMinutes
+                && settingsManager.quietHoursEndMinutes == preset.endMinutes
+            if isSelected {
+                item.state = .on
+                matchedQuietHoursPreset = true
+            }
+            quietHoursMenu.addItem(item)
+        }
+
+        quietHoursMenu.addItem(NSMenuItem.separator())
+
+        let isCustomQuietHoursSelected = settingsManager.quietHoursEnabled && !matchedQuietHoursPreset
+        let customQuietHoursTitle = isCustomQuietHoursSelected
+            ? "Custom (\(TimeAnnouncementSchedule.formatQuietHoursRange(startMinutes: settingsManager.quietHoursStartMinutes, endMinutes: settingsManager.quietHoursEndMinutes)))…"
+            : "Custom…"
+        let customQuietHoursItem = NSMenuItem(
+            title: customQuietHoursTitle,
+            action: #selector(showCustomQuietHours),
+            keyEquivalent: ""
+        )
+        customQuietHoursItem.target = self
+        customQuietHoursItem.state = isCustomQuietHoursSelected ? .on : .off
+        quietHoursMenu.addItem(customQuietHoursItem)
+
+        let quietHoursMenuItem = NSMenuItem(title: "Quiet Hours", action: nil, keyEquivalent: "")
+        quietHoursMenuItem.submenu = quietHoursMenu
+        menu.addItem(quietHoursMenuItem)
+
         // Voice submenu
         let voiceMenu = NSMenu()
 
@@ -147,6 +232,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         kokoroItem.target = self
         kokoroItem.state = settingsManager.voiceProvider == .kokoro ? .on : .off
         voiceMenu.addItem(kokoroItem)
+
+        let whisperItem = NSMenuItem(title: "Whisper the Time", action: #selector(selectWhisperVoice), keyEquivalent: "")
+        whisperItem.target = self
+        whisperItem.state = settingsManager.voiceProvider == .whisper ? .on : .off
+        voiceMenu.addItem(whisperItem)
 
         let elevenLabsItem = NSMenuItem(title: "ElevenLabs - Zara", action: #selector(selectElevenLabsVoice), keyEquivalent: "")
         elevenLabsItem.target = self
@@ -188,12 +278,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Launch at login
         let launchItem = NSMenuItem(
-            title: "Launch at Login",
+            title: loginItemTitle,
             action: #selector(toggleLaunchAtLogin),
             keyEquivalent: ""
         )
         launchItem.target = self
-        launchItem.state = settingsManager.launchAtLogin ? .on : .off
+        launchItem.state = loginItemState
         menu.addItem(launchItem)
 
         let diagnosticsItem = NSMenuItem(title: "Copy Support Diagnostics", action: #selector(copySupportDiagnostics), keyEquivalent: "")
@@ -258,8 +348,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Cancel")
 
         let inputField = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        inputField.setAccessibilityLabel("Interval in minutes")
         inputField.stringValue = "\(settingsManager.intervalMinutes)"
         alert.accessoryView = inputField
+        alert.window.initialFirstResponder = inputField
 
         let response = alert.runModal()
         if response == .alertFirstButtonReturn {
@@ -276,6 +368,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 settingsManager.intervalMinutes = minutes
                 timeAnnouncer?.updateInterval(minutes: minutes)
                 setupMenu()
+            } else {
+                showAlert(title: "Invalid Interval", message: "Enter a whole number of minutes greater than zero.")
             }
         }
     }
@@ -303,21 +397,137 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupMenu()
     }
 
+    @objc func toggleQuietHours() {
+        settingsManager.quietHoursEnabled.toggle()
+        if settingsManager.isInQuietHours() {
+            timeAnnouncer?.cancelCurrentSpeech()
+        }
+        setupMenu()
+    }
+
+    @objc func setPresetQuietHours(_ sender: NSMenuItem) {
+        guard Self.quietHoursPresets.indices.contains(sender.tag) else { return }
+        let preset = Self.quietHoursPresets[sender.tag]
+        settingsManager.quietHoursStartMinutes = preset.startMinutes
+        settingsManager.quietHoursEndMinutes = preset.endMinutes
+        settingsManager.quietHoursEnabled = true
+        if settingsManager.isInQuietHours() {
+            timeAnnouncer?.cancelCurrentSpeech()
+        }
+        setupMenu()
+    }
+
+    @objc func showCustomQuietHours() {
+        let alert = NSAlert()
+        alert.messageText = "Set Quiet Hours"
+        alert.informativeText = "Automatic announcements are silenced during this window. Manual announcements and voice previews still work."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 60))
+
+        let startLabel = NSTextField(labelWithString: "Start:")
+        startLabel.alignment = .right
+        startLabel.frame = NSRect(x: 0, y: 36, width: 52, height: 20)
+        container.addSubview(startLabel)
+
+        let startPicker = makeTimePicker(
+            minutesFromMidnight: settingsManager.quietHoursStartMinutes,
+            accessibilityLabel: "Quiet hours start time"
+        )
+        startPicker.frame = NSRect(x: 60, y: 34, width: 130, height: 24)
+        container.addSubview(startPicker)
+
+        let endLabel = NSTextField(labelWithString: "End:")
+        endLabel.alignment = .right
+        endLabel.frame = NSRect(x: 0, y: 6, width: 52, height: 20)
+        container.addSubview(endLabel)
+
+        let endPicker = makeTimePicker(
+            minutesFromMidnight: settingsManager.quietHoursEndMinutes,
+            accessibilityLabel: "Quiet hours end time"
+        )
+        endPicker.frame = NSRect(x: 60, y: 4, width: 130, height: 24)
+        container.addSubview(endPicker)
+
+        alert.accessoryView = container
+        alert.window.initialFirstResponder = startPicker
+
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            let startMinutes = minutesFromMidnight(for: startPicker.dateValue)
+            let endMinutes = minutesFromMidnight(for: endPicker.dateValue)
+
+            guard startMinutes != endMinutes else {
+                showAlert(
+                    title: "Invalid Quiet Hours",
+                    message: "Start and end times must be different."
+                )
+                return
+            }
+
+            settingsManager.quietHoursStartMinutes = startMinutes
+            settingsManager.quietHoursEndMinutes = endMinutes
+            settingsManager.quietHoursEnabled = true
+            if settingsManager.isInQuietHours() {
+                timeAnnouncer?.cancelCurrentSpeech()
+            }
+            setupMenu()
+        }
+    }
+
+    private func makeTimePicker(minutesFromMidnight: Int, accessibilityLabel: String) -> NSDatePicker {
+        let picker = NSDatePicker(frame: NSRect(x: 0, y: 0, width: 130, height: 24))
+        picker.datePickerStyle = .textFieldAndStepper
+        picker.datePickerElements = .hourMinute
+        picker.isBezeled = true
+        picker.isBordered = true
+        picker.calendar = Calendar.current
+        picker.timeZone = Calendar.current.timeZone
+        var components = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        components.hour = minutesFromMidnight / 60
+        components.minute = minutesFromMidnight % 60
+        components.second = 0
+        picker.dateValue = Calendar.current.date(from: components) ?? Date()
+        picker.setAccessibilityLabel(accessibilityLabel)
+        return picker
+    }
+
+    private func minutesFromMidnight(for date: Date) -> Int {
+        let components = Calendar.current.dateComponents([.hour, .minute], from: date)
+        return (components.hour ?? 0) * 60 + (components.minute ?? 0)
+    }
+
     @objc func setVolume(_ sender: NSMenuItem) {
         settingsManager.volume = Float(sender.tag) / 100.0
         setupMenu()
     }
 
     @objc func selectSystemVoice() {
+        timeAnnouncer?.cancelCurrentSpeech()
         settingsManager.voiceProvider = .system
         setupMenu()
     }
 
     @objc func selectKokoroVoice() {
-        settingsManager.voiceProvider = .kokoro
+        selectLocalVoice(.kokoro)
+    }
+
+    @objc func selectWhisperVoice() {
+        selectLocalVoice(.whisper)
+    }
+
+    private func selectLocalVoice(_ voice: SettingsManager.VoiceProvider) {
+        guard KokoroClient.supportsSetup else {
+            showKokoroSetupDialog()
+            return
+        }
+        timeAnnouncer?.cancelCurrentSpeech()
+        settingsManager.voiceProvider = voice
         if !KokoroClient.isInstalled {
             showKokoroSetupDialog()
-        } else {
+        } else if voice == .kokoro {
             KokoroClient.prepareForSpeech()
         }
         setupMenu()
@@ -328,6 +538,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             showApiKeyDialog()
         }
         if settingsManager.hasElevenLabsApiKey {
+            timeAnnouncer?.cancelCurrentSpeech()
             settingsManager.voiceProvider = .elevenlabs
             setupMenu()
         }
@@ -368,12 +579,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // from the clipboard because nobody retypes a path by hand.
         let command = KokoroClient.installCommand
         let alert = NSAlert()
-        alert.messageText = KokoroClient.isInstalled ? "Kokoro is installed" : "Install Kokoro"
+        if !KokoroClient.supportsSetup {
+            alert.messageText = "Kokoro needs Apple silicon"
+            alert.informativeText = "Run Time Announcer natively on Apple silicon to set up Kokoro. System Voice speaks on this Mac."
+            alert.runModal()
+            return
+        }
+        alert.messageText = KokoroClient.isInstalled ? "Repair Kokoro" : "Install Kokoro"
         alert.informativeText = KokoroClient.isInstalled
-            ? "Kokoro is ready. To rebuild the environment, paste this into Terminal:\n\n\(command)"
-            : "Kokoro is an optional higher-quality voice that runs entirely on your Mac. "
-              + "Setup needs Homebrew, downloads about 2 GB, and takes a few minutes.\n\n"
-              + "Paste this into Terminal, then choose Kokoro again:\n\n\(command)"
+            ? "Quit Time Announcer, then run this command in Terminal. Reopen the app and use Preview Voice.\n\n\(command)"
+            : "Kokoro speaks on your Mac. Setup needs an internet connection, Homebrew, and either uv or Python 3.11. "
+              + "It can download about 2 GB.\n\n"
+              + "Run this command in Terminal, then choose Kokoro and use Preview Voice.\n\n\(command)"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Copy Command")
         alert.addButton(withTitle: "OK")
@@ -387,14 +604,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showApiKeyDialog() {
         let alert = NSAlert()
         alert.messageText = "ElevenLabs API Key"
-        alert.informativeText = "Enter your ElevenLabs API key to use premium voices:"
+        alert.informativeText = "Time phrases and your API key are sent to ElevenLabs to generate speech and may use paid credits. The key is stored in macOS Keychain. Choose System Voice to stop cloud requests."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
 
         let inputField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         inputField.placeholderString = "xi-xxxxxxxxxxxxxxxxxxxxxxxx"
+        inputField.setAccessibilityLabel("ElevenLabs API key")
         alert.accessoryView = inputField
+        alert.window.initialFirstResponder = inputField
 
         let response = alert.runModal()
         if response == .alertFirstButtonReturn {
@@ -406,6 +625,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 } catch {
                     showAlert(title: "Could Not Save API Key", message: error.localizedDescription)
                 }
+            } else {
+                showAlert(title: "API Key Required", message: "Enter a key, or choose Cancel to keep using your current voice.")
             }
         }
     }
@@ -419,14 +640,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
+    private var statusHeaderTitle: String {
+        guard settingsManager.isEnabled else {
+            return "Paused"
+        }
+        if settingsManager.isInQuietHours() {
+            let endTime = TimeAnnouncementSchedule.formatMinutesFromMidnight(settingsManager.quietHoursEndMinutes)
+            return "Quiet Hours (until \(endTime))"
+        }
+        return "✓ Announcing"
+    }
+
     private var voiceStatusTitle: String {
+        if let status = timeAnnouncer?.speechStatus { return status }
         switch settingsManager.voiceProvider {
         case .system:
             return "Voice: System Voice"
         case .kokoro:
-            return KokoroClient.isInstalled ? "Voice: Kokoro Ready" : "Voice: Kokoro Needs Install"
+            return KokoroClient.isInstalled ? "Voice: Kokoro Selected" : "Voice: Kokoro Needs Install"
+        case .whisper:
+            return KokoroClient.isInstalled ? "Voice: Whisper the Time (Nicole)" : "Voice: Kokoro Needs Install"
         case .elevenlabs:
-            return settingsManager.hasElevenLabsApiKey ? "Voice: ElevenLabs Ready" : "Voice: ElevenLabs Needs API Key"
+            return settingsManager.hasElevenLabsApiKey ? "Voice: ElevenLabs Selected" : "Voice: ElevenLabs Needs API Key"
         }
     }
 
@@ -446,27 +681,52 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func toggleLaunchAtLogin() {
-        settingsManager.launchAtLogin.toggle()
-
-        if #available(macOS 13.0, *) {
-            do {
-                if settingsManager.launchAtLogin {
-                    try SMAppService.mainApp.register()
-                } else {
-                    try SMAppService.mainApp.unregister()
-                }
-            } catch {
-                print("Failed to update login item: \(error)")
-                // Revert the setting if it failed
-                settingsManager.launchAtLogin.toggle()
+        if SMAppService.mainApp.status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+            return
+        }
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
             }
+            settingsManager.launchAtLogin = SMAppService.mainApp.status == .enabled
+            if SMAppService.mainApp.status == .requiresApproval {
+                showAlert(title: "Login Approval Needed", message: "Allow Time Announcer in System Settings > General > Login Items. Choose Launch at Login again to open those settings.")
+            }
+        } catch {
+            showAlert(title: "Could Not Change Launch at Login", message: "macOS reports: \(error.localizedDescription) Open System Settings > General > Login Items to check access.")
         }
 
         setupMenu()
     }
 
+    private var loginItemTitle: String {
+        SMAppService.mainApp.status == .requiresApproval ? "Launch at Login: Approval Needed…" : "Launch at Login"
+    }
+
+    private var loginItemState: NSControl.StateValue {
+        switch SMAppService.mainApp.status {
+        case .enabled: return .on
+        case .requiresApproval: return .mixed
+        default: return .off
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        statusHeaderMenuItem?.title = statusHeaderTitle
+        if let item = menu.items.first(where: { $0.action == #selector(toggleLaunchAtLogin) }) {
+            item.title = loginItemTitle
+            item.state = loginItemState
+        }
+    }
+
     @objc func copySupportDiagnostics() {
-        let diagnostics = SupportDiagnostics.make(settingsManager: settingsManager)
+        let loginStatus = SMAppService.mainApp.status == .requiresApproval
+            ? "Approval needed"
+            : (SMAppService.mainApp.status == .enabled ? "Yes" : "No")
+        let diagnostics = SupportDiagnostics.make(settingsManager: settingsManager, loginStatus: loginStatus)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(diagnostics, forType: .string)
@@ -476,6 +736,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func quitApp() {
         NSApplication.shared.terminate(nil)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        timeAnnouncer?.stop()
+        KokoroClient.shutdown()
     }
 
     private static func makeSettingsManager() -> SettingsManager {

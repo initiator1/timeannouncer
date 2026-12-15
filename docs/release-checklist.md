@@ -1,12 +1,15 @@
 # Release Checklist
 
-> **SHIPPED 2026-05-26.** v1.0.0 is public on GitHub — signed, notarized,
-> stapled, with real downloads. Anything below marked "Remaining" refers to the
-> ORIGINAL pre-release state and is stale. This staleness had a real cost: for
-> two months Douglas believed he had never shipped anything, because this file
-> still said notarization was outstanding. **If you change release state, update
-> this file in the same commit.**
+## 1.0.3 (7) · 2026-12-15
 
+[GitHub release and downloads](https://github.com/initiator1/timeannouncer/releases/tag/v1.0.3)
+
+- 23 tests passed on Apple silicon. The universal app and DMG passed Apple notarization, stapling and Gatekeeper checks.
+- Verified the installed update preserves preferences. The isolated launch check passed. Packaged Kokoro generated Nicole and Heart audio offline.
+- No physical Intel Mac, macOS 13, second Mac, earbud listening test, full login cycle or paid ElevenLabs call was part of this check.
+- DMG SHA-256 `256ab483fa058d8789d0919a59cdfcff13a004ed240aaa435deedddb9c32fa51`.
+
+## Historical 1.0.0 checklist
 
 This checklist tracks the direct-download macOS launch path for TimeAnnouncer.
 

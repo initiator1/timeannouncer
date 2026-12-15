@@ -46,8 +46,9 @@ final class SupportDiagnosticsTests: XCTestCase {
         XCTAssertTrue(diagnostics.contains("Announcements Enabled: Yes"))
         XCTAssertTrue(diagnostics.contains("Interval: 15 minutes"))
         XCTAssertTrue(diagnostics.contains("Timing Mode: Clock-Aligned"))
+        XCTAssertTrue(diagnostics.contains("Quiet Hours: Off"))
         XCTAssertTrue(diagnostics.contains("Voice Provider: ElevenLabs"))
-        XCTAssertTrue(diagnostics.contains("Voice Readiness: Ready"))
+        XCTAssertTrue(diagnostics.contains("Voice Readiness: Key saved (not verified)"))
         XCTAssertTrue(diagnostics.contains("Volume: 50%"))
         XCTAssertTrue(diagnostics.contains("Launch at Login: Yes"))
         XCTAssertTrue(diagnostics.contains("Kokoro Installed: No"))
@@ -74,5 +75,27 @@ final class SupportDiagnosticsTests: XCTestCase {
 
         XCTAssertTrue(diagnostics.contains("Voice Provider: Kokoro 82M"))
         XCTAssertTrue(diagnostics.contains("Voice Readiness: Needs Kokoro Install"))
+    }
+
+    func testDiagnosticsIncludeEnabledQuietHoursWindow() {
+        let settings = SettingsManager(defaults: defaults)
+        settings.quietHoursEnabled = true
+        settings.quietHoursStartMinutes = 22 * 60 + 30
+        settings.quietHoursEndMinutes = 7 * 60
+
+        let diagnostics = SupportDiagnostics.make(
+            settingsManager: settings,
+            environment: SupportDiagnosticsEnvironment(
+                appName: "TimeAnnouncer",
+                appVersion: "1.0",
+                buildNumber: "7",
+                operatingSystem: "macOS 26.5",
+                generatedAt: Date(timeIntervalSince1970: 0),
+                kokoroInstalled: false
+            ),
+            hasElevenLabsApiKey: false
+        )
+
+        XCTAssertTrue(diagnostics.contains("Quiet Hours: On (22:30–07:00)"))
     }
 }

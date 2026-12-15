@@ -1,10 +1,22 @@
 # Changelog
 
-## Unreleased
+## 1.0.3 — December 15, 2026
 
-- **Buy Me a Coffee…** menu item added. It opens
-  https://ko-fi.com/initiatorworks?app=timeannouncer. The app stays free and
-  MIT-licensed.
+- Add Whisper the Time with Kokoro Nicole on Apple silicon.
+- Schedule Quiet Hours for automatic announcements.
+- Improve local voice setup, repair, and recovery from damaged audio.
+- Include the reliability and privacy updates tested in the 1.0.2 candidate.
+- Add an optional support link. All features remain free.
+
+## 1.0.2 — Internal candidate
+
+- Bound local and cloud voice waits; recover from worker failures and cancel stale speech.
+- Show voice preparation/fallback and actual login approval state.
+- Explain invalid input and cloud credit use in context.
+- Reopen the existing menu from Applications or Spotlight.
+- Include the local-preferences privacy manifest.
+- Verify package identity and publication destination; retain a previous package.
+- Run live smoke only from the verified installed app to preserve login routing.
 
 ## 1.0.1 — 2026-07-26
 

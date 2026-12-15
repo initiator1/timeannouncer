@@ -1,11 +1,40 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import json
+import re
 import sys
+from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING
 
 import numpy as np
 import soundfile as sf
-from kokoro import KPipeline
+
+if TYPE_CHECKING:
+    from kokoro import KPipeline
+
+SAMPLE_RATE = 24000
+
+
+class RepairRequired(RuntimeError):
+    pass
+
+
+def make_pipeline(lang_code: str) -> KPipeline:
+    try:
+        torch_version = version("torch")
+    except PackageNotFoundError:
+        torch_version = ""
+    release = re.fullmatch(r"(\d+)\.(\d+)\.\d+(?:\+[a-zA-Z0-9.]+)?", torch_version)
+    series = tuple(map(int, release.groups())) if release else ()
+    # Keep this check aligned with the PyTorch requirement in setup-kokoro.sh.
+    if series < (2, 10) or series == (2, 14):
+        raise RepairRequired("Use Repair Kokoro Install to update PyTorch before using Kokoro.")
+
+    from kokoro import KPipeline
+
+    return KPipeline(lang_code=lang_code, repo_id="hexgrad/Kokoro-82M")
 
 
 def synthesize_with_pipeline(
@@ -14,6 +43,7 @@ def synthesize_with_pipeline(
     voice: str,
     output: str,
     speed: float,
+    leading_silence: float = 0,
 ) -> None:
     generator = pipeline(text, voice=voice, speed=speed, split_pattern=r"\n+")
 
@@ -25,16 +55,22 @@ def synthesize_with_pipeline(
         raise RuntimeError("Kokoro returned no audio chunks")
 
     audio = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
-    sf.write(output, audio, 24000)
+    if leading_silence:
+        audio = np.pad(audio, (round(leading_silence * SAMPLE_RATE), 0))
+    sf.write(output, audio, SAMPLE_RATE)
 
 
 def synthesize(text: str, voice: str, output: str, lang_code: str, speed: float) -> None:
-    pipeline = KPipeline(lang_code=lang_code, repo_id="hexgrad/Kokoro-82M")
+    pipeline = make_pipeline(lang_code)
     synthesize_with_pipeline(pipeline, text, voice, output, speed)
 
 
 def run_server(lang_code: str, default_voice: str, default_speed: float) -> int:
-    pipeline = KPipeline(lang_code=lang_code, repo_id="hexgrad/Kokoro-82M")
+    try:
+        pipeline = make_pipeline(lang_code)
+    except RepairRequired:
+        print(json.dumps({"ready": False, "error": "repair_required"}), flush=True)
+        return 1
     print(json.dumps({"ready": True}), flush=True)
 
     for raw_line in sys.stdin:
@@ -50,6 +86,7 @@ def run_server(lang_code: str, default_voice: str, default_speed: float) -> int:
                 voice=request.get("voice", default_voice),
                 output=request["output"],
                 speed=float(request.get("speed", default_speed)),
+                leading_silence=float(request.get("leadingSilence", 0)),
             )
             print(json.dumps({"ok": True}), flush=True)
         except Exception as exc:
